@@ -1,0 +1,177 @@
+library(shiny)
+library(readxl)
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(tibble)
+library(Metrics)
+library(ggplot2)
+library(shinycssloaders)
+
+## preprocess data ======
+df_raw <- read_excel("XXX - Inflation\\Data Inputs.xlsx", sheet = "XX") %>%
+  mutate(
+    Date = as.Date(`...2`),
+    cpi_index = as.numeric(`SG Core CPI`),
+    oil = `WTI Oil Mthly Average`,
+    stage2 = Stage2
+  ) %>%
+  arrange(Date) %>%
+  mutate(
+    cpi_yoy = 100 * (log(cpi_index) - log(lag(cpi_index, 12))),
+    oil_yoy = 100 * (log(oil) - log(lag(oil, 12))),
+    stage2_yoy = 100 * (log(stage2) - log(lag(stage2, 12))),
+    oil_yoy_lag3 = lag(oil_yoy, 3),
+    stage2_yoy_lag3 = lag(stage2_yoy, 3)
+  ) %>%
+  filter(!is.na(cpi_yoy), !is.na(oil_yoy_lag3), !is.na(stage2_yoy_lag3))
+
+#ui ========
+ui <- fluidPage(
+  titlePanel("Singapore CPI YoY Forecast"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      numericInput("forecast_horizon", "Forecast Horizon (Months):", value = 24, min = 1, max = 60, step = 1),
+      
+      radioButtons("model_choice", "Choose Model Type:",
+                   choices = c("ARIMA" = "arima", "ARIMAX" = "arimax"),
+                   selected = "arimax"),
+      
+      numericInput("custom_oil", "Oil YoY Shock (%):", value = NA, step = 0.1),
+      numericInput("custom_stage2", "Stage2 YoY Shock (%):", value = NA, step = 0.1),
+      
+      dateRangeInput("date_range", "Select Date Range to Display:",
+                     start = NULL, end = NULL, format = "yyyy-mm", startview = "year"),
+      
+      checkboxInput("show_actuals", "Show Historical CPI YoY", value = TRUE),
+      
+      actionButton("run_btn", "Run Forecast", width = "100%"),
+      
+      br(),
+      downloadButton("download_data", "Download Forecast CSV", width = "100%")
+    ),
+    
+    mainPanel(
+      tabsetPanel(
+        tabPanel("Forecast Plot", 
+                 withSpinner(plotOutput("forecastPlot"), type = 4, color = "#0072B2")),
+        
+        tabPanel("Forecast Table", tableOutput("forecastTable")),
+        tabPanel("RMSE vs Naive", verbatimTextOutput("rmseOutput"))
+      )
+    )
+  )
+)
+
+## server =========
+server <- function(input, output, session) {
+  forecast_df <- reactiveVal()
+  rmse_report <- reactiveVal()
+  
+  observe({
+    updateDateRangeInput(session, "date_range",
+                         start = min(df_raw$Date, na.rm = TRUE),
+                         end = max(df_raw$Date, na.rm = TRUE)
+    )
+  })
+  
+  observeEvent(input$run_btn, {
+    df <- df_raw
+    
+    if (nrow(df) < 24) {
+      showNotification("Not enough data for ARIMA modeling. Minimum 24 observations required.", type = "error")
+      return(NULL)
+    }
+    
+    h <- input$forecast_horizon
+    
+    #shock path if given
+    shock_oil <- ifelse(is.na(input$custom_oil), tail(df$oil_yoy, 1), input$custom_oil)
+    shock_stage2 <- ifelse(is.na(input$custom_stage2), tail(df$stage2_yoy, 1), input$custom_stage2)
+    
+    future_xreg <- matrix(rep(c(shock_oil, tail(df$oil_yoy_lag3, 1),
+                                shock_stage2, tail(df$stage2_yoy_lag3, 1)), each = h),
+                          ncol = 4, byrow = TRUE)
+    
+    if (input$model_choice == "arimax") {
+      y <- ts(df$cpi_yoy, frequency = 12)
+      xreg <- as.matrix(df[, c("oil_yoy", "oil_yoy_lag3", "stage2_yoy", "stage2_yoy_lag3")])
+      model <- auto.arima(y, xreg = xreg, seasonal = FALSE)
+      fc <- forecast(model, xreg = future_xreg, h = h)
+    } else {
+      ts_data <- ts(df$cpi_yoy, frequency = 12)
+      model <- auto.arima(ts_data, seasonal = FALSE)
+      fc <- forecast(model, h = h)
+    }
+    
+    future_dates <- seq(max(df$Date) %m+% months(1), by = "month", length.out = h)
+    forecast_tbl <- tibble(
+      Date = future_dates,
+      Forecast_YoY = as.numeric(fc$mean),
+      Lower_80 = fc$lower[, 1],
+      Upper_80 = fc$upper[, 1],
+      Lower_95 = fc$lower[, 2],
+      Upper_95 = fc$upper[, 2]
+    )
+    
+    forecast_df(forecast_tbl)
+    
+    df <- df %>%
+      mutate(
+        naive_forecast = lag(cpi_yoy, 12),
+        actual_yoy_future = lead(cpi_yoy, 12),
+        naive_error = actual_yoy_future - naive_forecast
+      )
+    naive_df <- df %>% filter(!is.na(naive_forecast) & !is.na(actual_yoy_future))
+    
+    rmse_val <- rmse(naive_df$actual_yoy_future, naive_df$naive_forecast)
+    rmse_report(paste("Naive RMSE:", round(rmse_val, 3)))
+  })
+  
+  output$forecastPlot <- renderPlot({
+    req(forecast_df())
+    
+    plot_data <- forecast_df() %>%
+      filter(Date >= input$date_range[1], Date <= input$date_range[2])
+    
+    actual_data <- df_raw %>%
+      filter(Date >= input$date_range[1], Date <= input$date_range[2])
+    
+    p <- ggplot() +
+      { if (input$show_actuals) geom_line(data = actual_data, aes(x = Date, y = cpi_yoy), color = "black") } +
+      
+      geom_line(data = plot_data, aes(x = Date, y = Forecast_YoY), color = "blue", size = 1) +
+      geom_ribbon(data = plot_data, aes(x = Date, ymin = Lower_80, ymax = Upper_80), fill = "skyblue", alpha = 0.3) +
+      geom_ribbon(data = plot_data, aes(x = Date, ymin = Lower_95, ymax = Upper_95), fill = "lightgray", alpha = 0.2) +
+      geom_vline(xintercept = max(df_raw$Date), linetype = "dashed", color = "darkgray") +
+      labs(title = "CPI YoY Forecast",
+           y = "Forecast YoY (%)",
+           x = "Date",
+           caption = "Black = Historical CPI | Blue = Forecast | Shaded = Confidence Intervals") +
+      theme_minimal()
+    
+    p
+  })
+  
+  output$forecastTable <- renderTable({
+    req(forecast_df())
+    forecast_df()
+  })
+  
+  output$rmseOutput <- renderPrint({
+    req(rmse_report())
+    rmse_report()
+  })
+  
+  output$download_data <- downloadHandler(
+    filename = function() {
+      paste0("cpi_forecast_", Sys.Date(), ".csv")
+    },
+    content = function(file) {
+      write.csv(forecast_df(), file, row.names = FALSE)
+    }
+  )
+}
+
+shinyApp(ui, server)
